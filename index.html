@@ -82,7 +82,7 @@
     inset:0;
     overflow:hidden;
     container-type:size;
-    background:#07110f;
+    background:#e5f1ec;
     cursor:grab;
     touch-action:none;
   }
@@ -99,13 +99,50 @@
     position:absolute;
     left:50%;
     top:50%;
-    width:max(150cqw, calc(150cqh * 16 / 9));
+    width:max(160cqw, calc(160cqh * 16 / 9));
     aspect-ratio:16 / 9;
     transform:translate(-50%, -50%) scale(1);
     transform-origin:50% 50%;
-    transition:transform .95s var(--ease);
     will-change:transform;
     overflow:hidden;
+  }
+  .zoom-ctrl{
+    display:inline-flex;
+    align-items:center;
+    gap:4px;
+    padding:4px;
+    border-radius:99px;
+    background:var(--clay-bg);
+    border:1px solid rgba(255,255,255,.88);
+    box-shadow:var(--clay-pill-shadow);
+  }
+  .zbtn{
+    width:calc(var(--u)*30);
+    height:calc(var(--u)*30);
+    min-width:28px;
+    min-height:28px;
+    border-radius:50%;
+    background:linear-gradient(155deg, #f7fcf9, #e1efea);
+    border:1px solid rgba(255,255,255,.85);
+    color:#102e26;
+    font-size:16px;
+    font-weight:600;
+    line-height:1;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    box-shadow:0 3px 8px rgba(15,58,46,.12), inset 0 1px 2px #fff;
+    transition:transform .14s var(--ease), background .14s ease;
+  }
+  .zbtn:hover{background:#fff;transform:scale(1.06)}
+  .zbtn:active{transform:scale(.94)}
+  .zval{
+    min-width:36px;
+    text-align:center;
+    font-size:max(11px, calc(var(--u)*12));
+    font-weight:600;
+    color:#194035;
+    user-select:none;
   }
   .marker.ready{z-index:10}
   .ward-dd{
@@ -1645,6 +1682,11 @@
           </svg>
           Footfall
         </button>
+        <div class="zoom-ctrl" aria-label="Map zoom controls">
+          <button class="zbtn" id="zoomOutBtn" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+          <span class="zval num" id="zoomVal">1.0×</span>
+          <button class="zbtn" id="zoomInBtn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+        </div>
         <button class="lchip reset-view" id="resetViewBtn" type="button" title="Reset map zoom and position">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
@@ -2677,36 +2719,87 @@
 
   const worldEl = document.getElementById('world');
   const resetViewBtn = document.getElementById('resetViewBtn');
-  let mapPanX = 0, mapPanY = 0;   // user drag offset in px
-  let mapZoom = 0;                // user wheel zoom delta
-  let hoverX = 0, hoverY = 0;     // subtle cursor parallax in px
+  const zoomValEl = document.getElementById('zoomVal');
+  const zoomInBtn = document.getElementById('zoomInBtn');
+  const zoomOutBtn = document.getElementById('zoomOutBtn');
+
+  let mapPanX = 0, mapPanY = 0;   // user drag / wheel-scroll offset in px
+  let mapZoom = 0;                // user zoom offset (0 = 1.0x, up to +1.0 = 2.0x)
+  let hoverX = 0, hoverY = 0;     // kept at 0 so cursor movement never shakes the map
   let isDragging = false, dragStartX = 0, dragStartY = 0, startPanX = 0, startPanY = 0;
+
+  // Smooth rAF camera state (zero fighting with CSS transitions!)
+  let curX = 0, curY = 0, curScale = 1.0;
+  let targetX = 0, targetY = 0, targetScale = 1.0;
+  let camRaf = 0;
 
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+  function renderCameraFrame() {
+    camRaf = 0;
+    const lerp = isDragging ? 0.38 : 0.14;
+    if (prefersReduce) {
+      curX = targetX; curY = targetY; curScale = targetScale;
+    } else {
+      curX += (targetX - curX) * lerp;
+      curY += (targetY - curY) * lerp;
+      curScale += (targetScale - curScale) * lerp;
+    }
+
+    worldEl.style.transform = `translate(calc(-50% + ${curX.toFixed(2)}px), calc(-50% + ${curY.toFixed(2)}px)) scale(${curScale.toFixed(4)})`;
+
+    const done = Math.abs(targetX - curX) < 0.08 && Math.abs(targetY - curY) < 0.08 && Math.abs(targetScale - curScale) < 0.0008;
+    if (!done && !prefersReduce) {
+      camRaf = requestAnimationFrame(renderCameraFrame);
+    } else {
+      curX = targetX; curY = targetY; curScale = targetScale;
+      worldEl.style.transform = `translate(calc(-50% + ${curX.toFixed(2)}px), calc(-50% + ${curY.toFixed(2)}px)) scale(${curScale.toFixed(4)})`;
+    }
+  }
+
   function applyMapTransform(key) {
-    if (!worldEl) return;
+    if (!worldEl || !mapEl) return;
     const z = zones[key] || zones.z07;
     const isSmall = window.matchMedia('(max-width:820px), (max-aspect-ratio:4/5)').matches;
-    const baseX = isSmall ? -58 : -50;
+    targetScale = clamp(1.0 + mapZoom, 1.0, 2.0);
+
+    // Scaled image dimensions guarantee ZERO black edges at any zoom level or corner ward
+    const ww = (worldEl.offsetWidth || mapEl.offsetWidth) * targetScale;
+    const wh = (worldEl.offsetHeight || mapEl.offsetHeight) * targetScale;
+    const mw = mapEl.offsetWidth;
+    const mh = mapEl.offsetHeight;
+    const maxOffsetX = Math.max(0, (ww - mw) * 0.5);
+    const maxOffsetY = Math.max(0, (wh - mh) * 0.5);
+
     const scrollPx = Math.min(90, window.scrollY * 0.14);
-    const maxPanX = Math.max(180, (worldEl.offsetWidth - mapEl.offsetWidth) * 0.5);
-    const maxPanY = Math.max(120, (worldEl.offsetHeight - mapEl.offsetHeight) * 0.5);
-    mapPanX = clamp(mapPanX, -maxPanX, maxPanX);
-    mapPanY = clamp(mapPanY, -maxPanY, maxPanY);
+    const wardPxX = ((isSmall ? z.pan.x * 0.55 : z.pan.x) / 100) * (worldEl.offsetWidth || mapEl.offsetWidth);
+    const wardPxY = ((isSmall ? z.pan.y * 0.5 : z.pan.y) / 100) * (worldEl.offsetHeight || mapEl.offsetHeight);
 
-    const tx = baseX + (isSmall ? z.pan.x * 0.55 : z.pan.x);
-    const ty = -50 + (isSmall ? z.pan.y * 0.5 : z.pan.y);
-    worldEl.style.transform = `translate(calc(${tx}% + ${(mapPanX + hoverX).toFixed(1)}px), calc(${ty}% + ${(mapPanY + hoverY + scrollPx).toFixed(1)}px))`;
+    targetX = clamp(wardPxX + mapPanX, -maxOffsetX, maxOffsetX);
+    targetY = clamp(wardPxY + mapPanY + scrollPx, -maxOffsetY, maxOffsetY);
 
+    // Keep user pan offsets strictly synced with clamped bounds
+    mapPanX = clamp(mapPanX, -maxOffsetX - wardPxX, maxOffsetX - wardPxX);
+    mapPanY = clamp(mapPanY, -maxOffsetY - wardPxY - scrollPx, maxOffsetY - wardPxY - scrollPx);
+
+    if (zoomValEl) zoomValEl.textContent = `${targetScale.toFixed(1)}×`;
     if (resetViewBtn) {
-      resetViewBtn.classList.toggle('show', Math.abs(mapPanX) > 4 || Math.abs(mapPanY) > 4);
+      resetViewBtn.classList.toggle('show', Math.abs(mapPanX) > 4 || Math.abs(mapPanY) > 4 || targetScale > 1.02);
     }
+    if (!camRaf) camRaf = requestAnimationFrame(renderCameraFrame);
   }
   window.addEventListener('scroll', () => applyMapTransform(currentWardKey), { passive: true });
   window.addEventListener('resize', () => applyMapTransform(currentWardKey));
 
-  // Cursor click-and-drag panning on the map
+  // Smooth zoom helper for buttons & Ctrl+Wheel
+  function stepZoom(delta) {
+    mapZoom = clamp(+(mapZoom + delta).toFixed(2), 0, 1.0);
+    applyMapTransform(currentWardKey);
+  }
+  if (zoomInBtn) zoomInBtn.addEventListener('click', e => { e.stopPropagation(); stepZoom(0.2); });
+  if (zoomOutBtn) zoomOutBtn.addEventListener('click', e => { e.stopPropagation(); stepZoom(-0.2); });
+
+  // Steady click-and-drag panning on the map (zero jitter on hover!)
   mapEl.addEventListener('pointerdown', e => {
     if (e.target.closest('button, a, input, select, .card, .det, .lchips, .brand-grp, .user-grp')) return;
     isDragging = true;
@@ -2715,52 +2808,39 @@
     startPanX = mapPanX;
     startPanY = mapPanY;
     mapEl.classList.add('dragging');
-    worldEl.classList.add('dragging');
     mapEl.setPointerCapture(e.pointerId);
   });
   mapEl.addEventListener('pointermove', e => {
-    if (isDragging) {
-      mapPanX = startPanX + (e.clientX - dragStartX);
-      mapPanY = startPanY + (e.clientY - dragStartY);
-      applyMapTransform(currentWardKey);
-    } else if (!prefersReduce && !e.target.closest('.card, .det')) {
-      const r = mapEl.getBoundingClientRect();
-      const nx = (e.clientX - r.left) / r.width - 0.5;
-      const ny = (e.clientY - r.top) / r.height - 0.5;
-      hoverX = -nx * 24;
-      hoverY = -ny * 16;
-      applyMapTransform(currentWardKey);
-    }
+    if (!isDragging) return;
+    mapPanX = startPanX + (e.clientX - dragStartX);
+    mapPanY = startPanY + (e.clientY - dragStartY);
+    applyMapTransform(currentWardKey);
   });
   const endDrag = () => {
     if (!isDragging) return;
     isDragging = false;
     mapEl.classList.remove('dragging');
-    worldEl.classList.remove('dragging');
   };
   mapEl.addEventListener('pointerup', endDrag);
   mapEl.addEventListener('pointercancel', endDrag);
-  mapEl.addEventListener('pointerleave', () => {
-    endDrag();
-    hoverX = 0; hoverY = 0;
-    applyMapTransform(currentWardKey);
-  });
+  mapEl.addEventListener('pointerleave', endDrag);
 
-  // Mouse-wheel / trackpad scrolls (pans) the big map — no zooming
+  // Wheel scrolls/pans the map smoothly; Ctrl+Wheel zooms smoothly
   mapEl.addEventListener('wheel', e => {
     if (e.target.closest('.card, .det, .rail, .drawer, .modal')) return;
     e.preventDefault();
-    mapPanX -= e.deltaX * 1.1;
-    mapPanY -= e.deltaY * 1.1;
-    worldEl.classList.add('dragging');
-    applyMapTransform(currentWardKey);
-    clearTimeout(mapEl._wheelTimer);
-    mapEl._wheelTimer = setTimeout(() => worldEl.classList.remove('dragging'), 120);
+    if (e.ctrlKey || e.metaKey) {
+      stepZoom(e.deltaY < 0 ? 0.12 : -0.12);
+    } else {
+      mapPanX -= e.deltaX * 0.9;
+      mapPanY -= e.deltaY * 0.9;
+      applyMapTransform(currentWardKey);
+    }
   }, { passive: false });
 
   if (resetViewBtn) {
     resetViewBtn.addEventListener('click', () => {
-      mapPanX = 0; mapPanY = 0; mapZoom = 0; hoverX = 0; hoverY = 0;
+      mapPanX = 0; mapPanY = 0; mapZoom = 0;
       applyMapTransform(currentWardKey);
       showToast('Map view reset');
     });
